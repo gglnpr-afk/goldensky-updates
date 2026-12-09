@@ -421,10 +421,13 @@ while "{" not in lines[j]:
         sys.exit(2)
 depth = 0
 api_idx = None
+perpath = {}
+perpath_seen = []
 unexpected = []
 k = j
 while k < len(lines):
     ln = lines[k]
+    depth_before = depth
     depth += ln.count("{") - ln.count("}")
     if k > j:
         m = re.match(r"^\s*handle\s+(\S+)", ln)
@@ -433,25 +436,41 @@ while k < len(lines):
             if p.startswith("/api/vip"):
                 print("caddy: /api/vip handle already present - skip")
                 sys.exit(10)
-            if p.startswith("/api") and p != "/api/*":
-                unexpected.append(p)
-            if p == "/api/*" and api_idx is None:
-                api_idx = k
+            if p == "/api/*":
+                if api_idx is None:
+                    api_idx = k
+            elif p.startswith("/api"):
+                d = depth
+                e = k
+                while d > depth_before and e + 1 < len(lines):
+                    e += 1
+                    d += lines[e].count("{") - lines[e].count("}")
+                perpath[p] = e
+                perpath_seen.append(p)
         if re.search(r"handle_path\s+/api", ln):
             unexpected.append("handle_path /api")
     k += 1
     if depth <= 0:
         break
+block = ["\thandle /api/vip/* {", "\t\treverse_proxy 127.0.0.1:8079", "\t}"]
+if api_idx is not None:
+    unexpected += perpath_seen
+    at = api_idx
+    note = "ahead of /api/* handle"
+elif set(perpath) == {"/api/me", "/api/claim", "/api/health"}:
+    at = perpath["/api/health"] + 1
+    note = "after /api/health handle (per-path /api shape)"
+else:
+    unexpected += perpath_seen
+    at = j + 1
+    note = "at top of site block (no /api routing found)"
 if unexpected:
     print("caddy: unexpected /api routing %s - STOP, not guessing" % unexpected,
           file=sys.stderr)
     sys.exit(2)
-block = ["\thandle /api/vip/* {", "\t\treverse_proxy 127.0.0.1:8079", "\t}"]
-at = api_idx if api_idx is not None else j + 1
 lines[at:at] = block
 open(path, "w").write("\n".join(lines))
-print("caddy: /api/vip/* handle inserted before line %d (ahead of any /api/* handle)"
-      % (at + 1))
+print("caddy: /api/vip/* handle inserted before line %d (%s)" % (at + 1, note))
 PYEOF_CADDY
 rc=$?
 if [ $rc -ne 0 ] && [ $rc -ne 10 ]; then
