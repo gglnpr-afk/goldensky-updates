@@ -6,6 +6,7 @@
 #   vip-admin disable <user> | enable <user> | del <user>
 #   vip-admin extend <user> <days>
 #   vip-admin setpass <user>
+#   vip-admin resetdevice <user>   (clear the bound device / hwid)
 #
 # Data lives in /root/vipgate/ (override with VIPGATE_DIR), shared with the
 # gs-vipgate service. Passwords are generated here, printed ONCE, and stored
@@ -22,6 +23,7 @@ from urllib.parse import unquote, urlparse
 DATA_DIR = os.environ.get("VIPGATE_DIR", "/root/vipgate")
 USERS_PATH = os.path.join(DATA_DIR, "users.json")
 TOKENS_PATH = os.path.join(DATA_DIR, "tokens.json")
+NOTIFY_STATE_PATH = os.path.join(DATA_DIR, "notify_state.json")
 PBKDF2_ITERATIONS = 200000
 USER_RE = re.compile(r"^[a-z0-9_-]{3,24}$")
 PW_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
@@ -133,6 +135,7 @@ def cmd_add(args):
         "quota_gb": quota,
         "disabled": False,
         "profiles": profiles,
+        "hwid": None,
     }
     save(USERS_PATH, users)
     print("VIP account created")
@@ -153,11 +156,12 @@ def cmd_list(args):
     for user in sorted(users):
         rec = users[user]
         quota = rec.get("quota_gb")
-        print("%s  expires %s  %s  profiles %d  quota %s" % (
+        print("%s  expires %s  %s  profiles %d  quota %s  device: %s" % (
             user, rec.get("expires"),
             "DISABLED" if rec.get("disabled") else "active",
             len(rec.get("profiles", [])),
-            "unlimited" if quota is None else "%s GB" % quota))
+            "unlimited" if quota is None else "%s GB" % quota,
+            "bound" if rec.get("hwid") else "-"))
 
 
 def cmd_disable(args, disabled):
@@ -210,6 +214,24 @@ def cmd_setpass(args):
     print("- it cannot be shown again.")
 
 
+def cmd_resetdevice(args):
+    if len(args) != 1:
+        fail("usage: vip-admin resetdevice <user>")
+    users = load(USERS_PATH)
+    rec = get_user(users, args[0])
+    rec["hwid"] = None
+    save(USERS_PATH, users)
+    # also drop this user's notify-throttle entries, so a device_mismatch
+    # right after the reset can notify again immediately
+    state = load(NOTIFY_STATE_PATH)
+    keep = {k: v for k, v in state.items()
+            if not k.startswith(args[0] + "|")}
+    if len(keep) != len(state):
+        save(NOTIFY_STATE_PATH, keep)
+    print("%s: device binding cleared - the next login with a device"
+          " binds it" % args[0])
+
+
 def cmd_del(args):
     if len(args) != 1:
         fail("usage: vip-admin del <user>")
@@ -225,7 +247,7 @@ def main():
     args = sys.argv[1:]
     if not args:
         print(__doc__.strip().split("\n\n")[0] if __doc__ else "")
-        print("usage: vip-admin add|list|disable|enable|extend|setpass|del ...")
+        print("usage: vip-admin add|list|disable|enable|extend|setpass|resetdevice|del ...")
         return 1
     cmd, rest = args[0], args[1:]
     if cmd == "add":
@@ -240,10 +262,12 @@ def main():
         cmd_extend(rest)
     elif cmd == "setpass":
         cmd_setpass(rest)
+    elif cmd == "resetdevice":
+        cmd_resetdevice(rest)
     elif cmd == "del":
         cmd_del(rest)
     else:
-        fail("unknown command %r - use add|list|disable|enable|extend|setpass|del" % cmd)
+        fail("unknown command %r - use add|list|disable|enable|extend|setpass|resetdevice|del" % cmd)
     return 0
 
 
