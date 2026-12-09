@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+# vip-admin - GOLDENSKY VIP gateway account manager (run on the box, as root).
+#
+#   vip-admin add <user> <days> <quota_gb|0> <link1> [link2 ...]
+#   vip-admin list
+#   vip-admin disable <user> | enable <user> | del <user>
+#   vip-admin extend <user> <days>
+#   vip-admin setpass <user>
+#
+# Data lives in /root/vipgate/ (override with VIPGATE_DIR), shared with the
+# gs-vipgate service. Passwords are generated here, printed ONCE, and stored
+# only as pbkdf2_hmac(sha256) hashes - they cannot be shown again.
+import hashlib
+import json
+import os
+import re
+import secrets
+import sys
+from datetime import date, timedelta
+from urllib.parse import unquote, urlparse
+
+DATA_DIR = os.environ.get("VIPGATE_DIR", "/root/vipgate")
+USERS_PATH = os.path.join(DATA_DIR, "users.json")
+TOKENS_PATH = os.path.join(DATA_DIR, "tokens.json")
+PBKDF2_ITERATIONS = 200000
+USER_RE = re.compile(r"^[a-z0-9_-]{3,24}$")
+PW_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+
+def fail(msg):
+    print("ERROR: %s" % msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def load(path):
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save(path, data):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh, indent=1, sort_keys=True)
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        pass
+    os.replace(tmp, path)
+
+
+def gen_password():
+    return "".join(secrets.choice(PW_ALPHABET) for _ in range(10))
+
+
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt,
+                            PBKDF2_ITERATIONS).hex()
+    return salt.hex(), h
+
+
+def check_user_arg(user):
+    if not USER_RE.match(user or ""):
+        fail("bad username %r - must match [a-z0-9_-]{3,24}" % (user,))
+
+
+def get_user(users, user):
+    check_user_arg(user)
+    rec = users.get(user)
+    if rec is None:
+        fail("no such VIP account: %s" % user)
+    return rec
+
+
+def drop_tokens(username):
+    tokens = load(TOKENS_PATH)
+    keep = {t: e for t, e in tokens.items() if e.get("username") != username}
+    if len(keep) != len(tokens):
+        save(TOKENS_PATH, keep)
+
+
+def profile_name(link, user, seen):
+    frag = unquote(urlparse(link).fragment or "").strip()
+    name = frag if frag else "GOLDENSKY-VIP-%s" % user
+    base, i = name, 2
+    while name in seen:
+        name = "%s-%d" % (base, i)
+        i += 1
+    seen.add(name)
+    return name
+
+
+def cmd_add(args):
+    if len(args) < 4:
+        fail("usage: vip-admin add <user> <days> <quota_gb|0> <link1> [link2 ...]")
+    user = args[0]
+    check_user_arg(user)
+    try:
+        days = int(args[1])
+        if days <= 0:
+            raise ValueError
+    except ValueError:
+        fail("days must be a positive integer, got %r" % args[1])
+    if args[2] == "0":
+        quota = None
+    else:
+        try:
+            q = float(args[2])
+            if q <= 0:
+                raise ValueError
+        except ValueError:
+            fail("quota_gb must be 0 (unlimited) or a positive number, got %r" % args[2])
+        quota = int(q) if q == int(q) else q
+    links = args[3:]
+    users = load(USERS_PATH)
+    if user in users:
+        fail("account %s already exists - use setpass / extend / del first" % user)
+    seen = set()
+    profiles = [{"name": profile_name(l, user, seen), "link": l} for l in links]
+    password = gen_password()
+    salt, h = hash_password(password)
+    expires = (date.today() + timedelta(days=days)).isoformat()
+    users[user] = {
+        "salt": salt,
+        "hash": h,
+        "iterations": PBKDF2_ITERATIONS,
+        "expires": expires,
+        "quota_gb": quota,
+        "disabled": False,
+        "profiles": profiles,
+    }
+    save(USERS_PATH, users)
+    print("VIP account created")
+    print("USERNAME %s" % user)
+    print("PASSWORD %s" % password)
+    print("expires: %s   quota: %s   profiles: %d"
+          % (expires, ("unlimited" if quota is None else "%s GB" % quota),
+             len(profiles)))
+    print("Give the password to the customer NOW - it is stored only as a")
+    print("hash and cannot be shown again. Lost it? vip-admin setpass %s" % user)
+
+
+def cmd_list(args):
+    users = load(USERS_PATH)
+    if not users:
+        print("(no VIP accounts yet)")
+        return
+    for user in sorted(users):
+        rec = users[user]
+        quota = rec.get("quota_gb")
+        print("%s  expires %s  %s  profiles %d  quota %s" % (
+            user, rec.get("expires"),
+            "DISABLED" if rec.get("disabled") else "active",
+            len(rec.get("profiles", [])),
+            "unlimited" if quota is None else "%s GB" % quota))
+
+
+def cmd_disable(args, disabled):
+    if len(args) != 1:
+        fail("usage: vip-admin %s <user>" % ("disable" if disabled else "enable"))
+    users = load(USERS_PATH)
+    rec = get_user(users, args[0])
+    rec["disabled"] = disabled
+    save(USERS_PATH, users)
+    if disabled:
+        drop_tokens(args[0])
+    print("%s: %s" % (args[0], "disabled" if disabled else "enabled"))
+
+
+def cmd_extend(args):
+    if len(args) != 2:
+        fail("usage: vip-admin extend <user> <days>")
+    try:
+        days = int(args[1])
+        if days <= 0:
+            raise ValueError
+    except ValueError:
+        fail("days must be a positive integer, got %r" % args[1])
+    users = load(USERS_PATH)
+    rec = get_user(users, args[0])
+    try:
+        cur = date.fromisoformat(rec.get("expires", ""))
+    except Exception:
+        cur = date.today()
+    base = max(date.today(), cur)
+    rec["expires"] = (base + timedelta(days=days)).isoformat()
+    save(USERS_PATH, users)
+    print("%s: expires now %s" % (args[0], rec["expires"]))
+
+
+def cmd_setpass(args):
+    if len(args) != 1:
+        fail("usage: vip-admin setpass <user>")
+    users = load(USERS_PATH)
+    rec = get_user(users, args[0])
+    password = gen_password()
+    salt, h = hash_password(password)
+    rec["salt"], rec["hash"], rec["iterations"] = salt, h, PBKDF2_ITERATIONS
+    save(USERS_PATH, users)
+    drop_tokens(args[0])
+    print("New password for %s" % args[0])
+    print("USERNAME %s" % args[0])
+    print("PASSWORD %s" % password)
+    print("Old sessions were logged out. Give the password to the customer NOW")
+    print("- it cannot be shown again.")
+
+
+def cmd_del(args):
+    if len(args) != 1:
+        fail("usage: vip-admin del <user>")
+    users = load(USERS_PATH)
+    get_user(users, args[0])
+    del users[args[0]]
+    save(USERS_PATH, users)
+    drop_tokens(args[0])
+    print("%s: deleted" % args[0])
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__.strip().split("\n\n")[0] if __doc__ else "")
+        print("usage: vip-admin add|list|disable|enable|extend|setpass|del ...")
+        return 1
+    cmd, rest = args[0], args[1:]
+    if cmd == "add":
+        cmd_add(rest)
+    elif cmd == "list":
+        cmd_list(rest)
+    elif cmd == "disable":
+        cmd_disable(rest, True)
+    elif cmd == "enable":
+        cmd_disable(rest, False)
+    elif cmd == "extend":
+        cmd_extend(rest)
+    elif cmd == "setpass":
+        cmd_setpass(rest)
+    elif cmd == "del":
+        cmd_del(rest)
+    else:
+        fail("unknown command %r - use add|list|disable|enable|extend|setpass|del" % cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
