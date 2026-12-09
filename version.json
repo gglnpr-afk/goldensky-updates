@@ -1,6 +1,6 @@
 {
-  "version_code": 474,
-  "version_name": "1.0.51",
-  "apk_url": "https://github.com/gglnpr-afk/goldensky-updates/releases/download/V1.0.51/goldensky-1.0.51.apk",
-  "notes": "Design အသစ် — Home / Servers / Tools တွေ navy + gold ပုံစံ ပြောင်းထားတယ်၊ Connect လုပ်ရင် Vibrate ပါတယ်၊ Settings switch ပြင်ထားတယ်။"
+  "version_code": 477,
+  "version_name": "1.0.54",
+  "apk_url": "https://github.com/gglnpr-afk/goldensky-updates/releases/download/V1.0.54/goldensky-1.0.54.apk",
+  "notes": "VIP Login အသစ် (Shield ခလုတ်မှ ဝင်ရန်)၊ ဒီဇိုင်းအသစ် (စာလုံး/Connect ခလုတ်/Server Card)၊ Servers မှာ VIP/FREE/MY အပိုင်းခွဲ၊ ⋮ Menu ပြင်ဆင်ချက်။"
 }
