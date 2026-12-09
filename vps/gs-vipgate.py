@@ -6,15 +6,23 @@
 #
 # Data (in /root/vipgate/, override with VIPGATE_DIR):
 #   users.json  {username: {salt, hash, iterations, expires "YYYY-MM-DD",
-#                           quota_gb|null, disabled, profiles [{name, link}]}}
+#                           quota_gb|null, disabled, profiles [{name, link}],
+#                           hwid|null}}
 #   tokens.json {token: {username, expires_ts}}
+#   notify.json {bot_token, chat_id} - OPTIONAL Telegram admin notifications;
+#               notify_state.json is the throttle bookkeeping for them.
 # Passwords are pbkdf2_hmac(sha256) hashes - never stored or logged in plain
 # text, and never included in any response.
 #
 # API:
-#   POST /api/vip/login   {username, password}
+#   POST /api/vip/login   {username, password[, hwid]}
 #       -> 200 {ok, token, username, expires, quota_gb, profiles}
 #          401 wrong credentials / 403 disabled or expired / 429 rate-limited
+#       hwid (newer apps): the first hwid seen binds the account to that
+#       device; a different hwid is rejected 403 device_mismatch. No hwid
+#       (legacy app) is always allowed and never binds or checks. Every
+#       successful login ROTATES the token: all previous tokens for the
+#       user are deleted and exactly one new token is issued.
 #   GET  /api/vip/me      Authorization: Bearer <token> -> same payload, no token
 #   POST /api/vip/logout  Authorization: Bearer <token> -> {ok:true}
 #   GET  /api/vip/health  -> {ok:true}
@@ -26,6 +34,7 @@ import secrets
 import sys
 import threading
 import time
+import urllib.request
 from datetime import datetime, time as dtime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -34,14 +43,19 @@ HOST = os.environ.get("VIPGATE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("VIPGATE_PORT", "8079"))
 USERS_PATH = os.path.join(DATA_DIR, "users.json")
 TOKENS_PATH = os.path.join(DATA_DIR, "tokens.json")
+NOTIFY_PATH = os.path.join(DATA_DIR, "notify.json")
+NOTIFY_STATE_PATH = os.path.join(DATA_DIR, "notify_state.json")
+TG_API_BASE = os.environ.get("VIPGATE_TG_API", "https://api.telegram.org")
 
 PBKDF2_ITERATIONS = 200000
 TOKEN_TTL = 30 * 86400          # 30 days max; also capped at account expiry
 RATE_WINDOW = 15 * 60           # 15 minutes
 RATE_MAX_FAILS = 5              # failed logins per (username, IP) in window
 MAX_BODY = 16384
+NOTIFY_THROTTLE = 10 * 60       # at most 1 notify per (user, event) per 10 min
+MAX_HWID = 128                  # max accepted hwid length
 
-_lock = threading.Lock()
+_lock = threading.RLock()  # RLock: notify() re-enters it from inside _login
 _fails = {}  # (username, ip) -> [timestamps]
 
 
@@ -68,6 +82,10 @@ def _save(path, data):
 
 def load_users():
     return _load(USERS_PATH)
+
+
+def save_users(users):
+    _save(USERS_PATH, users)
 
 
 def load_tokens():
@@ -127,6 +145,73 @@ def _record_fail(key):
 
 def _clear_fails(key):
     _fails.pop(key, None)
+
+
+# ---------------------------------------------------------------- telegram notify
+# Optional: if notify.json exists in the data dir ({bot_token, chat_id}),
+# login events are reported to the admin on Telegram. Strictly
+# fire-and-forget: the send runs on a daemon thread, every failure is
+# swallowed, and a notification problem can never block or fail a login.
+# Messages only ever contain the username and the event - never passwords,
+# tokens or hwids.
+_notify_cfg_cache = [0.0, None]  # [notify.json mtime, (bot_token, chat_id)|None]
+
+
+def _notify_cfg():
+    try:
+        mt = os.path.getmtime(NOTIFY_PATH)
+    except Exception:
+        _notify_cfg_cache[0], _notify_cfg_cache[1] = 0.0, None
+        return None
+    if _notify_cfg_cache[0] == mt and _notify_cfg_cache[1] is not None:
+        return _notify_cfg_cache[1]
+    cfg = None
+    try:
+        with open(NOTIFY_PATH) as fh:
+            raw = json.load(fh)
+        tok, chat = raw.get("bot_token"), raw.get("chat_id")
+        if isinstance(tok, str) and tok and isinstance(chat, (str, int)) and chat != "":
+            cfg = (tok, str(chat))
+    except Exception:
+        cfg = None
+    _notify_cfg_cache[0], _notify_cfg_cache[1] = mt, cfg
+    return cfg
+
+
+def _tg_send(token, chat_id, text):
+    data = json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8")
+    req = urllib.request.Request(
+        "%s/bot%s/sendMessage" % (TG_API_BASE, token),
+        data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        resp.read()
+
+
+def _tg_send_quietly(token, chat_id, text):
+    try:
+        _tg_send(token, chat_id, text)
+    except Exception:
+        pass
+
+
+def notify(event, username, text):
+    cfg = _notify_cfg()
+    if cfg is None:
+        return
+    now = time.time()
+    with _lock:
+        state = _load(NOTIFY_STATE_PATH)
+        skey = "%s|%s" % (username, event)
+        try:
+            last = float(state.get(skey, 0))
+        except Exception:
+            last = 0
+        if now - last < NOTIFY_THROTTLE:
+            return
+        state[skey] = now
+        _save(NOTIFY_STATE_PATH, state)
+    threading.Thread(target=_tg_send_quietly, args=(cfg[0], cfg[1], text),
+                     daemon=True).start()
 
 
 # ---------------------------------------------------------------- handler
@@ -237,15 +322,24 @@ class Handler(BaseHTTPRequestHandler):
                 or not username or not password:
             self._send(400, {"ok": False, "error": "bad request"})
             return
+        hwid = data.get("hwid")
+        if hwid is not None:
+            if not isinstance(hwid, str) or len(hwid) > MAX_HWID:
+                self._send(400, {"ok": False, "error": "bad request"})
+                return
+            hwid = hwid.strip() or None
         key = (username, self.client_address[0])
         with _lock:
             if _rate_limited(key):
                 self._send(429, {"ok": False,
                                  "error": "too many failed attempts - try again later"})
                 return
-            rec = load_users().get(username)
+            users = load_users()
+            rec = users.get(username)
             if rec is None or not verify_password(password, rec):
                 _record_fail(key)
+                notify("login_fail", username,
+                       "⚠️ VIP login failed: %s" % username)
                 self._send(401, {"ok": False,
                                  "error": "invalid username or password"})
                 return
@@ -255,15 +349,36 @@ class Handler(BaseHTTPRequestHandler):
             if account_expired(rec):
                 self._send(403, {"ok": False, "error": "account expired"})
                 return
+            bound_now = False
+            if hwid is not None:
+                stored_hwid = rec.get("hwid")
+                if stored_hwid is None:
+                    rec["hwid"] = hwid
+                    save_users(users)
+                    bound_now = True
+                elif stored_hwid != hwid:
+                    notify("device_mismatch", username,
+                           "⛔ VIP device mismatch: %s"
+                           " — account is bound to another device" % username)
+                    self._send(403, {"ok": False,
+                                     "error": "device_mismatch",
+                                     "message": "This account is bound to another device"})
+                    return
             _clear_fails(key)
             token = secrets.token_hex(32)
             exp_ts = min(time.time() + TOKEN_TTL, expiry_end_ts(rec))
             tokens = load_tokens()
             now = time.time()
+            # Rotation: drop expired tokens AND every previous token of
+            # this user - a successful login leaves exactly one live token.
             tokens = {t: e for t, e in tokens.items()
-                      if float(e.get("expires_ts", 0)) >= now}
+                      if float(e.get("expires_ts", 0)) >= now
+                      and e.get("username") != username}
             tokens[token] = {"username": username, "expires_ts": exp_ts}
             save_tokens(tokens)
+            notify("login_ok", username,
+                   "🔐 VIP login: %s%s" % (
+                       username, " (new device bound)" if bound_now else ""))
         payload = public_payload(username, rec)
         payload["token"] = token
         self._send(200, payload)
