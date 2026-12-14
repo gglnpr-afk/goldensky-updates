@@ -25,6 +25,17 @@
 #   nohup bash setup-gs-merge-spaceship.sh > /root/gs-merge.log 2>&1 &
 # Links saved to /root/gs-links.txt (0600). Re-run = skip existing
 # inbounds, re-run self-tests.
+# v3 (2026-12-14, after v1+v2 rolled back): THE bug was config perms —
+# the helper's atomic write (mkstemp 0600, root) replaced config.json
+# with a root-only file; xray runs as user `xray`, journal said
+# "open /usr/local/etc/xray/config.json: permission denied", exit 23,
+# while root-run `xray -test` passed. v3 preserves mode/owner in the
+# helper AND chown/chmod + readability-verifies config and cert files
+# after EVERY write (merge, rollback restore, cert install, and in the
+# acme reloadcmd forever). It also runtime-preflights the merged
+# config in a throwaway xray process AS the service user on remapped
+# ports before touching the live service, and SKIPs (not aborts) any
+# inbound whose port is bound by a foreign process.
 set -uo pipefail
 
 DOMAIN="busterzone.mobi"
@@ -41,24 +52,97 @@ result(){ RESULTS="$RESULTS
 $1: $2"; echo "  [$2] $1"; case "$2" in FAIL*) FAILFLAG=1;; SKIP*) PARTIALFLAG=1;; esac; }
 tcp_busy(){ ss -tln 2>/dev/null | grep -qE "[:.]$1[[:space:]]"; }
 udp_busy(){ ss -uln 2>/dev/null | grep -qE "[:.]$1[[:space:]]"; }
+ERR_LINES=""
+
+# --- perms: THE v1/v2 bug. xray runs as a service user (not root);
+# every config/cert write must leave files readable by that user. ---
+XRAY_USER="root"
+detect_xray_user(){
+  local u
+  u="$(systemctl show -p User --value xray 2>/dev/null || true)"
+  if [ -n "$u" ] && id "$u" >/dev/null 2>&1; then
+    XRAY_USER="$u"
+  elif id xray >/dev/null 2>&1; then
+    XRAY_USER="xray"
+  else
+    XRAY_USER="root"
+  fi
+  echo "xray service user: $XRAY_USER"
+  if [ "$XRAY_USER" != "root" ]; then
+    RELOADCMD="chown $XRAY_USER $CERTDIR/fullchain.pem $CERTDIR/key.pem; chmod 644 $CERTDIR/fullchain.pem; chmod 600 $CERTDIR/key.pem; systemctl restart xray"
+  else
+    RELOADCMD="systemctl restart xray"
+  fi
+}
+fix_config_perms(){
+  if [ "$XRAY_USER" != "root" ]; then
+    chown "$XRAY_USER" "$CFG" 2>/dev/null || true
+    chmod 640 "$CFG" 2>/dev/null || true
+  else
+    chmod 644 "$CFG" 2>/dev/null || true
+  fi
+  ls -l "$CFG" 2>/dev/null | sed 's/^/  config perms: /'
+}
+fix_cert_perms(){
+  [ -d "$CERTDIR" ] || return 0
+  if [ "$XRAY_USER" != "root" ]; then
+    chown "$XRAY_USER" "$CERTDIR" 2>/dev/null || true
+    chmod 750 "$CERTDIR" 2>/dev/null || true
+    [ -f "$CERTDIR/fullchain.pem" ] && { chown "$XRAY_USER" "$CERTDIR/fullchain.pem" 2>/dev/null; chmod 644 "$CERTDIR/fullchain.pem" 2>/dev/null; }
+    [ -f "$CERTDIR/key.pem" ] && { chown "$XRAY_USER" "$CERTDIR/key.pem" 2>/dev/null; chmod 600 "$CERTDIR/key.pem" 2>/dev/null; }
+  else
+    chmod 755 "$CERTDIR" 2>/dev/null || true
+    [ -f "$CERTDIR/fullchain.pem" ] && chmod 644 "$CERTDIR/fullchain.pem" 2>/dev/null
+    [ -f "$CERTDIR/key.pem" ] && chmod 600 "$CERTDIR/key.pem" 2>/dev/null
+  fi
+  ls -ld "$CERTDIR" 2>/dev/null | sed 's/^/  certdir perms: /'
+  ls -l "$CERTDIR/fullchain.pem" "$CERTDIR/key.pem" 2>/dev/null | sed 's/^/  cert perms: /'
+  return 0
+}
+readable_as_xray(){ # path -> 0 if the service user can read it
+  [ "$XRAY_USER" = "root" ] && return 0
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$XRAY_USER" -- test -r "$1" 2>/dev/null
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -u "$XRAY_USER" test -r "$1" 2>/dev/null
+  else
+    return 0
+  fi
+}
 
 # ---------- embedded python merge helper (fixture-tested offline) ----------
 PYHELPER="$(mktemp /tmp/gs-merge-helper-XXXXXX.py)"
 trap 'rm -f "$PYHELPER"' EXIT
 cat > "$PYHELPER" <<'GSPYEOF'
-import json, os, sys, tempfile
+import json, os, stat, sys, tempfile
 
 def load(path):
     with open(path) as f:
         return json.load(f)
 
 def save(path, cfg):
+    # Preserve the destination's mode AND owner. mkstemp creates 0600
+    # owned by the writer (root); replacing config.json with that made
+    # it unreadable to the xray service user (v1/v2 rollback bug:
+    # "config.json: permission denied", exit 23).
     d = os.path.dirname(path) or "."
+    try:
+        st = os.stat(path)
+    except OSError:
+        st = None
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".gs-merge-", suffix=".json")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(cfg, f, indent=2)
             f.write("\n")
+            if st is not None:
+                os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
+                try:
+                    os.fchown(f.fileno(), st.st_uid, st.st_gid)
+                except OSError:
+                    pass
+            else:
+                os.fchmod(f.fileno(), 0o644)
         os.replace(tmp, path)
     except BaseException:
         try: os.unlink(tmp)
@@ -138,6 +222,40 @@ def main(argv):
                           "sniffing": dict(SNIFF)})
     if cmd == "add-hy2":
         return add(path, hy2_inbound(argv[3], argv[4], argv[5]))
+    if cmd == "remove-tag":
+        cfg = load(path)
+        before = cfg.get("inbounds", [])
+        after = [i for i in before if i.get("tag") != argv[3]]
+        if len(after) == len(before):
+            print("tag absent:", argv[3]); return 10
+        cfg["inbounds"] = after
+        save(path, cfg)
+        print("inbound removed:", argv[3]); return 0
+    if cmd == "preflight-copy":
+        # Throwaway copy for a runtime bind test: every inbound port
+        # remapped (+20000, wrapping down if needed) so it can run
+        # beside the live xray; log files stripped to stdout. Cert
+        # paths stay absolute on purpose — readability as the service
+        # user is part of what is being tested.
+        cfg = load(path)
+        used = set()
+        for i in cfg.get("inbounds", []):
+            p = i.get("port")
+            if not isinstance(p, int):
+                print("non-integer port, cannot remap:", i.get("tag"), p)
+                return 12
+            np = p + 20000 if p <= 45535 else p - 20000
+            while np in used:
+                np += 1
+            used.add(np)
+            print(i.get("tag", "-"), p, "->", np)
+            i["port"] = np
+        log = cfg.get("log")
+        if isinstance(log, dict):
+            log["access"] = ""; log["error"] = ""
+            log["loglevel"] = "warning"
+        save(argv[3], cfg)
+        return 0
     print("unknown command:", cmd); return 2
 
 if __name__ == "__main__":
@@ -157,6 +275,8 @@ echo "xray: $XRAY_BIN ($("$XRAY_BIN" version 2>/dev/null | head -1))"
 systemctl is-active --quiet xray \
   && echo "xray service: active" \
   || echo "WARNING: xray service is not active right now — kit will restart it at the end."
+detect_xray_user
+ls -l "$CFG" | sed 's/^/config perms (before): /'
 
 echo "Current inbounds (tag port protocol listen):"
 python3 "$PYHELPER" list "$CFG" | sed 's/^/  /' \
@@ -165,27 +285,30 @@ python3 "$PYHELPER" list "$CFG" | sed 's/^/  /' \
 port_info(){ python3 "$PYHELPER" port "$CFG" "$1"; }   # "tag protocol" or ""
 tag_info(){ python3 "$PYHELPER" tag "$CFG" "$1"; }     # "port protocol" or ""
 
-# VMess 8080: free-or-ours, else abort before touching anything.
+# VMess 8080 / HY2 8443: free-or-ours. A foreign inbound in this
+# config on the port = abort (config shape unexpected). A foreign
+# PROCESS bound on the port (e.g. the old root xray) = SKIP that
+# inbound only, never fail the whole kit.
+VMESS_SKIP_BOUND=0; HY2_SKIP_BOUND=0
 P8080="$(port_info 8080)"
 if [ -n "$P8080" ] && [ "$P8080" != "gs-vmess vmess" ]; then
   echo "ABORT: port 8080 already used by inbound '$P8080' — not ours, untouched."
   exit 1
 fi
 if [ -z "$P8080" ] && tcp_busy 8080; then
-  echo "ABORT: TCP 8080 is bound by a process outside the xray config:"
+  echo "TCP 8080 is bound by a process outside the xray config — VMess will be SKIPPED:"
   ss -tlnp 2>/dev/null | grep -E "[:.]8080[[:space:]]" || true
-  exit 1
+  VMESS_SKIP_BOUND=1
 fi
-# HY2 8443 UDP: free-or-ours, else abort.
 P8443="$(port_info 8443)"
 if [ -n "$P8443" ] && [ "$P8443" != "gs-hy2 hysteria" ]; then
   echo "ABORT: port 8443 already used by inbound '$P8443' — not ours, untouched."
   exit 1
 fi
 if [ -z "$P8443" ] && udp_busy 8443; then
-  echo "ABORT: UDP 8443 is bound by a process outside the xray config:"
+  echo "UDP 8443 is bound by a process outside the xray config — HY2 will be SKIPPED:"
   ss -ulnp 2>/dev/null | grep -E "[:.]8443[[:space:]]" || true
-  exit 1
+  HY2_SKIP_BOUND=1
 fi
 # Our tags must mean what we think they mean.
 for pair in "gs-vmess 8080 vmess" "gs-vless 25574 vless" "gs-hy2 8443 hysteria"; do
@@ -271,16 +394,17 @@ apply_merge(){
   local stepbak="$CFG.bak.gsmerge-$TS-$label"
   cp -a "$CFG" "$stepbak" || { echo "  step backup failed ($label)"; return 1; }
   if ! "$@"; then
-    cp -a "$stepbak" "$CFG"
+    cp -a "$stepbak" "$CFG"; fix_config_perms
     echo "  merge failed ($label) — step rolled back"
     return 1
   fi
+  fix_config_perms
   if "$XRAY_BIN" -test -c "$CFG" >>/tmp/gs-merge-xray-test.log 2>&1; then
     return 0
   fi
   echo "  xray -test rejected $label — step rolled back. Last log lines:"
   tail -3 /tmp/gs-merge-xray-test.log | sed 's/^/    /'
-  cp -a "$stepbak" "$CFG"
+  cp -a "$stepbak" "$CFG"; fix_config_perms
   return 1
 }
 gen_uuid(){ cat /proc/sys/kernel/random/uuid; }
@@ -303,7 +427,24 @@ HY2_CERT_OK=0
 ACME="$HOME/.acme.sh/acme.sh"
 if cert_ok; then
   HY2_CERT_OK=1
-  result "ACME cert" "PASS - existing cert for $DOMAIN valid >24h, issue skipped"
+  fix_cert_perms
+  # Re-register install-cert so the stored reloadcmd also fixes cert
+  # perms on every future renewal (acme rewrites files as root).
+  # Runs the reloadcmd now = xray restart on the still-old config.
+  if [ -x "$ACME" ]; then
+    if "$ACME" --install-cert -d "$DOMAIN" \
+        --fullchain-file "$CERTDIR/fullchain.pem" \
+        --key-file "$CERTDIR/key.pem" \
+        --reloadcmd "$RELOADCMD" >/tmp/gs-acme-install-cert.log 2>&1; then
+      echo "cert: install-cert re-registered (reloadcmd fixes perms + restarts xray)"
+    else
+      echo "cert: install-cert re-register FAILED (cert itself still valid), last lines:"
+      tail -10 /tmp/gs-acme-install-cert.log
+    fi
+    fix_cert_perms
+    systemctl is-active --quiet xray || systemctl restart xray || true
+  fi
+  result "ACME cert" "PASS - existing cert for $DOMAIN valid >24h, issue skipped, perms fixed for user $XRAY_USER"
 elif tcp_busy 443; then
   # :80 is gs-ohp (live) and is NEVER used for HTTP-01; ALPN on 443 only.
   result "ACME cert" "SKIP - TCP 443 busy, cannot run TLS-ALPN-01 (:80 is gs-ohp, never bound); HY2 skipped, rest commits"
@@ -365,11 +506,12 @@ else
       if "$ACME" --install-cert -d "$DOMAIN" \
           --fullchain-file "$CERTDIR/fullchain.pem" \
           --key-file "$CERTDIR/key.pem" \
-          --reloadcmd "systemctl restart xray" >/tmp/gs-acme-install-cert.log 2>&1; then
+          --reloadcmd "$RELOADCMD" >/tmp/gs-acme-install-cert.log 2>&1; then
         echo "cert: install-cert ok"
       else
         echo "cert: install-cert FAILED, last lines:"; tail -20 /tmp/gs-acme-install-cert.log
       fi
+      fix_cert_perms
       systemctl is-active --quiet xray || systemctl restart xray || true
     fi
     if cert_ok; then
@@ -382,13 +524,25 @@ else
   fi
 fi
 
+if [ "$HY2_CERT_OK" = 1 ]; then
+  fix_cert_perms
+  if readable_as_xray "$CERTDIR/fullchain.pem" && readable_as_xray "$CERTDIR/key.pem"; then
+    echo "cert readability as user $XRAY_USER: OK"
+  else
+    echo "WARNING: cert files NOT readable as user $XRAY_USER after perms fix"
+  fi
+fi
+
 # ---------- 2. VMess :8080 ----------
+VMESS_ADDED=0; HY2_ADDED=0
 if [ "$VMESS_PRESENT" = 1 ]; then
   result "VMess 8080" "PASS - gs-vmess already present, skipped (re-run)"
+elif [ "$VMESS_SKIP_BOUND" = 1 ]; then
+  result "VMess 8080" "SKIP - TCP 8080 bound by a foreign process (see preflight ss), VMess skipped, rest commits"
 else
   [ -n "$VMESS_UUID" ] || VMESS_UUID="$(gen_uuid)"
   if apply_merge vmess python3 "$PYHELPER" add-vmess "$CFG" "$VMESS_UUID"; then
-    VMESS_PRESENT=1
+    VMESS_PRESENT=1; VMESS_ADDED=1
     result "VMess 8080" "PASS - gs-vmess added, xray -test OK"
   else
     result "VMess 8080" "FAIL - merge/test failed, rolled back, rest continues"
@@ -423,22 +577,24 @@ fi
 # ---------- 4. HY2 UDP :8443 ----------
 if [ "$HY2_PRESENT" = 1 ]; then
   result "HY2 8443" "PASS - gs-hy2 already present${HY2_FORMAT:+ (format $HY2_FORMAT)}, skipped (re-run)"
+elif [ "$HY2_SKIP_BOUND" = 1 ]; then
+  result "HY2 8443" "SKIP - UDP 8443 bound by a foreign process (see preflight ss), HY2 skipped, rest commits"
 elif [ "$HY2_CERT_OK" != 1 ]; then
   result "HY2 8443" "SKIP - no valid cert (see ACME cert above), HY2 not added; VMess/regression still commit"
 else
   [ -n "$HY2_AUTH" ] || HY2_AUTH="$(gen_auth)"
   if apply_merge hy2a python3 "$PYHELPER" add-hy2 "$CFG" "$HY2_AUTH" "$CERTDIR" A; then
-    HY2_PRESENT=1; HY2_FORMAT=A
+    HY2_PRESENT=1; HY2_ADDED=1; HY2_FORMAT=A
     result "HY2 8443" "PASS - gs-hy2 added (format A), xray -test OK"
   elif apply_merge hy2b python3 "$PYHELPER" add-hy2 "$CFG" "$HY2_AUTH" "$CERTDIR" B; then
-    HY2_PRESENT=1; HY2_FORMAT=B
+    HY2_PRESENT=1; HY2_ADDED=1; HY2_FORMAT=B
     result "HY2 8443" "PASS - gs-hy2 added (format B; format A rejected), xray -test OK"
   else
     result "HY2 8443" "SKIP - both HY2 formats rejected by xray -test, this inbound rolled back, rest commits"
   fi
 fi
 
-# ---------- 5. restart + regression guard (Argo 8082, SS 8388) ----------
+# ---------- 5. pre-restart guards + runtime preflight + restart ----------
 wait_xray(){
   local i
   for i in $(seq 1 30); do
@@ -450,16 +606,120 @@ wait_xray(){
   done
   return 1
 }
+# A foreign process may have grabbed a target port while the kit ran
+# (cert issuance takes minutes). The live xray does not listen on
+# 8080/8443 yet, so any listener there now is foreign: drop just
+# that inbound instead of crashing the restart.
+if [ "$VMESS_ADDED" = 1 ] && tcp_busy 8080; then
+  echo "TCP 8080 became bound during the kit — dropping gs-vmess:"
+  ss -tlnp 2>/dev/null | grep -E "[:.]8080[[:space:]]" || true
+  python3 "$PYHELPER" remove-tag "$CFG" gs-vmess && VMESS_PRESENT=0
+  fix_config_perms
+  result "VMess 8080 runtime" "SKIP - TCP 8080 bound by a foreign process before restart, gs-vmess dropped, rest commits"
+fi
+if [ "$HY2_ADDED" = 1 ] && udp_busy 8443; then
+  echo "UDP 8443 became bound during the kit — dropping gs-hy2:"
+  ss -ulnp 2>/dev/null | grep -E "[:.]8443[[:space:]]" || true
+  python3 "$PYHELPER" remove-tag "$CFG" gs-hy2 && HY2_PRESENT=0
+  fix_config_perms
+  result "HY2 8443 runtime" "SKIP - UDP 8443 bound by a foreign process before restart, gs-hy2 dropped, rest commits"
+fi
+fix_config_perms
+fix_cert_perms
+if ! readable_as_xray "$CFG"; then
+  # Restarting now would kill the live service (the v1/v2 bug).
+  # Restore pre-kit config, fix perms, do NOT restart.
+  echo "ERROR: $CFG still not readable as user $XRAY_USER — restoring pre-kit config, live xray NOT restarted"
+  cp -a "$BACKUP0" "$CFG"; fix_config_perms
+  ERR_LINES="config.json not readable as user $XRAY_USER after perms fix; live xray left running untouched"
+  result "Config readability" "FAIL - not readable as user $XRAY_USER, pre-kit config restored, live xray not restarted"
+  echo; echo "================ SUMMARY ================"; echo "$RESULTS"
+  echo; echo "xray error lines:"; echo "$ERR_LINES"
+  echo; echo "KIT RESULT: FAIL (nothing from this kit is live; Argo/SS untouched)"
+  exit 1
+fi
+echo "config readability as user $XRAY_USER: OK"
+
+# Runtime preflight: throwaway xray AS the service user on remapped
+# ports. Catches runtime-only exits (perms, cert load, HY2 format)
+# WITHOUT dropping the live Argo/SS service.
+preflight_run(){
+  local d pid i rc
+  d="$(mktemp -d)"; chmod 755 "$d"
+  if ! python3 "$PYHELPER" preflight-copy "$CFG" "$d/c.json" >"$d/ports.txt" 2>"$d/err"; then
+    echo "runtime preflight: cannot build remapped copy:"; cat "$d/err" "$d/ports.txt"
+    ERR_LINES="$(tail -3 "$d/err" "$d/ports.txt" 2>/dev/null)"
+    rm -rf "$d"; return 1
+  fi
+  chmod 644 "$d/c.json"
+  echo "runtime preflight: throwaway xray as user $XRAY_USER, ports remapped:"
+  sed 's/^/  /' "$d/ports.txt"
+  if [ "$XRAY_USER" != "root" ] && command -v runuser >/dev/null 2>&1; then
+    runuser -u "$XRAY_USER" -- "$XRAY_BIN" run -config "$d/c.json" >"$d/log" 2>&1 &
+  else
+    "$XRAY_BIN" run -config "$d/c.json" >"$d/log" 2>&1 &
+  fi
+  pid=$!
+  for i in 1 2 3 4 5; do
+    kill -0 $pid 2>/dev/null || break
+    sleep 1
+  done
+  if kill -0 $pid 2>/dev/null; then
+    kill $pid 2>/dev/null; pkill -f "$d/c.json" 2>/dev/null
+    wait $pid 2>/dev/null
+    echo "runtime preflight: xray stayed up 5s as user $XRAY_USER"
+    rm -rf "$d"; return 0
+  fi
+  wait $pid 2>/dev/null; rc=$?
+  echo "runtime preflight FAILED (xray exited rc=$rc), output:"
+  tail -20 "$d/log"
+  ERR_LINES="$(grep -iE 'error|failed|permission denied|panic' "$d/log" | tail -5)"
+  [ -n "$ERR_LINES" ] || ERR_LINES="$(tail -3 "$d/log")"
+  rm -rf "$d"; return 1
+}
+PREFLIGHT_OK=0
+for attempt in 1 2 3; do
+  if preflight_run; then PREFLIGHT_OK=1; break; fi
+  # Drop the most suspect inbound added this run and retry, so one
+  # bad protocol cannot roll back everything.
+  if [ "$HY2_ADDED" = 1 ] && [ "$HY2_PRESENT" = 1 ]; then
+    echo "dropping gs-hy2 (added this run) and retrying preflight"
+    python3 "$PYHELPER" remove-tag "$CFG" gs-hy2 && HY2_PRESENT=0
+    fix_config_perms
+    result "HY2 8443 runtime" "SKIP - runtime preflight failed with gs-hy2 present, dropped, rest commits (see error lines)"
+  elif [ "$VMESS_ADDED" = 1 ] && [ "$VMESS_PRESENT" = 1 ]; then
+    echo "dropping gs-vmess (added this run) and retrying preflight"
+    python3 "$PYHELPER" remove-tag "$CFG" gs-vmess && VMESS_PRESENT=0
+    fix_config_perms
+    result "VMess 8080 runtime" "SKIP - runtime preflight failed with gs-vmess present, dropped, rest commits (see error lines)"
+  else
+    break
+  fi
+done
+if [ "$PREFLIGHT_OK" = 1 ]; then
+  result "Runtime preflight (throwaway xray as $XRAY_USER)" "PASS - merged config runs as service user on remapped ports"
+else
+  echo "runtime preflight still failing — restoring pre-kit config, live xray NOT restarted"
+  cp -a "$BACKUP0" "$CFG"; fix_config_perms
+  result "Runtime preflight (throwaway xray as $XRAY_USER)" "FAIL - merged config exits at runtime, pre-kit config restored, live xray not restarted"
+  echo; echo "================ SUMMARY ================"; echo "$RESULTS"
+  echo; echo "xray error lines:"; echo "$ERR_LINES"
+  echo; echo "KIT RESULT: FAIL (nothing from this kit is live; Argo/SS untouched)"
+  exit 1
+fi
+
 "$XRAY_BIN" -test -c "$CFG" >/tmp/gs-merge-xray-test.log 2>&1 \
   || { echo "WARNING: final config fails xray -test before restart:"; tail -3 /tmp/gs-merge-xray-test.log; }
+fix_config_perms
 systemctl restart xray || true
 if wait_xray; then
   result "xray restart + regression (Argo 8082, SS 8388)" "PASS - active, both still listening"
 else
   echo "xray did not come up cleanly within 30s — journal before rollback:"
   journalctl -u xray -n 40 --no-pager 2>/dev/null | tail -40
+  ERR_LINES="$(journalctl -u xray -n 60 --no-pager 2>/dev/null | grep -iE 'error|failed|permission denied|panic' | tail -5)"
   echo "restoring pre-kit config $BACKUP0"
-  cp -a "$BACKUP0" "$CFG"
+  cp -a "$BACKUP0" "$CFG"; fix_config_perms
   systemctl restart xray || true
   if wait_xray; then
     result "xray restart + regression (Argo 8082, SS 8388)" "FAIL - rolled back to pre-kit config, xray active again"
@@ -468,6 +728,7 @@ else
     journalctl -u xray -n 40 --no-pager 2>/dev/null | tail -40
   fi
   echo; echo "================ SUMMARY ================"; echo "$RESULTS"
+  echo; echo "xray error lines:"; echo "${ERR_LINES:-none captured}"
   echo; echo "KIT RESULT: FAIL (rolled back, nothing from this kit is live)"
   exit 1
 fi
@@ -532,6 +793,9 @@ fi
 echo
 echo "================ SUMMARY ================"
 echo "$RESULTS"
+if [ -n "$ERR_LINES" ]; then
+  echo; echo "xray error lines (from runtime preflight):"; echo "$ERR_LINES"
+fi
 echo
 echo "LINKS (also in $LINKS_FILE):"
 [ -n "$VMESS_LINK" ] && echo "$VMESS_LINK"
