@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # setup-marzban-https.sh — Phase 3b: Caddy :2087 + hosts + probe.
-# REBUILD COPY 2026-12-12: installs acme.sh itself if Phase 2 (HY2) was
-# skipped (Spaceship interim path); umask 077 scoped to the creds write
+# REBUILD COPY 2026-12-12, patched 2026-12-14: installs acme.sh itself if
+# Phase 2 (HY2) was skipped (Spaceship interim path); deps first, output
+# captured, Let's Encrypt forced (not ZeroSSL), TLS-ALPN-01 on 443 ONLY
+# (TCP 80 is the LIVE gs-ohp OpenVPN payload front — never bind/kill :80);
+# umask 077 scoped to the creds write
 # (the 2026-12-05 leak: caddy binary/certs landed 700/600, caddy user
 # locked out). Original in ../setup-marzban-https.sh untouched.
 # Run as root INTERACTIVELY (it asks for the panel admin once):
@@ -17,21 +20,43 @@ result(){ RESULTS="$RESULTS
 $1: $2"; echo "  [$2] $1"; }
 [ "$(id -u)" = "0" ] || { echo "Run as root."; exit 1; }
 curl -s --max-time 4 "$BASE/" >/dev/null 2>&1 || { echo "ABORT: Marzban app not answering on $BASE."; exit 1; }
+# Deps FIRST, output captured (diagnosable from this log alone).
+if ! command -v socat >/dev/null 2>&1 || ! command -v cron >/dev/null 2>&1 \
+   || ! command -v curl >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+  echo "installing deps (socat cron curl openssl ca-certificates) ..."
+  if apt-get update -qq >/tmp/acme-marz-apt.log 2>&1 \
+     && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq socat cron curl openssl ca-certificates >>/tmp/acme-marz-apt.log 2>&1; then
+    echo "deps installed"
+  else
+    echo "apt deps install FAILED, last lines:"; tail -20 /tmp/acme-marz-apt.log
+  fi
+fi
+systemctl enable --now cron >/dev/null 2>&1 || true
 if [ ! -x "$ACME" ]; then
   echo "acme.sh not found (Phase 2 skipped?) - installing..."
-  curl -s https://get.acme.sh | sh -s email=admin@$DOMAIN >/dev/null 2>&1
+  curl -fsSL https://get.acme.sh 2>/tmp/acme-marz-install.log | sh -s "email=admin@$DOMAIN" >>/tmp/acme-marz-install.log 2>&1
+  if [ ! -x "$ACME" ]; then
+    echo "get.acme.sh install did not produce $ACME, last lines:"; tail -20 /tmp/acme-marz-install.log
+    echo "fallback: tarball install from GitHub ..."
+    ACME_TMP="$(mktemp -d)"
+    if curl -fsSL https://github.com/acmesh-official/acme.sh/archive/refs/heads/master.tar.gz -o "$ACME_TMP/acme.tgz" 2>>/tmp/acme-marz-install.log \
+       && tar -xzf "$ACME_TMP/acme.tgz" -C "$ACME_TMP" \
+       && (cd "$ACME_TMP"/acme.sh-master && ./acme.sh --install -m "admin@$DOMAIN" >>/tmp/acme-marz-install.log 2>&1); then
+      echo "fallback install ran"
+    else
+      echo "fallback install FAILED, last lines:"; tail -20 /tmp/acme-marz-install.log
+    fi
+    rm -rf "$ACME_TMP"
+  fi
 fi
-[ -x "$ACME" ] || { echo "ABORT: acme.sh install failed."; exit 1; }
-command -v socat >/dev/null || { apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq socat >/dev/null 2>&1; }
-command -v socat >/dev/null || { echo "ABORT: socat missing and apt install failed."; exit 1; }
-# Cert challenge mode: HTTP-01 (--standalone) needs :80; if :80 is taken
-# but :443 is free, use TLS-ALPN-01 (--alpn, binds :443) instead.
-if ss -tln | grep -qE "[:.]80[[:space:]]"; then
-  if ss -tln | grep -qE "[:.]443[[:space:]]"; then echo "ABORT: TCP 80 and 443 both bound - cannot issue cert (HTTP-01 needs 80, TLS-ALPN-01 needs 443):"; ss -tlnp | grep -E "[:.](80|443)[[:space:]]"; exit 1; fi
-  ACME_MODE="--alpn"; echo "TCP 80 bound, 443 free - cert via TLS-ALPN-01 (--alpn)"
-else
-  ACME_MODE="--standalone"; echo "TCP 80 free - cert via HTTP-01 (--standalone)"
-fi
+[ -x "$ACME" ] || { echo "ABORT: acme.sh install failed (see output above)."; exit 1; }
+command -v socat >/dev/null || { echo "ABORT: socat missing and apt install failed (see output above)."; exit 1; }
+# Default CA is ZeroSSL (needs EAB/email account); force Let's Encrypt.
+"$ACME" --set-default-ca --server letsencrypt >/tmp/acme-marz-ca.log 2>&1 || tail -5 /tmp/acme-marz-ca.log
+"$ACME" --register-account -m "admin@$DOMAIN" --server letsencrypt >>/tmp/acme-marz-ca.log 2>&1 || true
+# Cert challenge: TLS-ALPN-01 (--alpn, binds :443) ONLY. TCP 80 is gs-ohp.
+if ss -tln | grep -qE "[:.]443[[:space:]]"; then echo "ABORT: TCP 443 bound - cannot issue cert via TLS-ALPN-01 (:80 is gs-ohp, never bound):"; ss -tlnp | grep -E "[:.]443[[:space:]]"; exit 1; fi
+ACME_MODE="--alpn"; echo "cert via TLS-ALPN-01 (--alpn on 443; :80 gs-ohp untouched)"
 if ss -tln | grep -qE "[:.]$PORT[[:space:]]"; then echo "ABORT: TCP $PORT already bound."; exit 1; fi
 
 # --- admin creds (for hosts/probe API work) ---
@@ -42,18 +67,18 @@ TOKEN="$(curl -s --max-time 8 -X POST "$BASE/api/admin/token" -d "grant_type=pas
 [ -n "$TOKEN" ] && result "Panel admin login" "PASS" || { result "Panel admin login" "FAIL - check username/password"; echo "$RESULTS"; exit 1; }
 AUTH=(-H "Authorization: Bearer $TOKEN")
 
-# --- cert for the panel domain ($ACME_MODE: --standalone HTTP-01 or --alpn TLS-ALPN-01) ---
+# --- cert for the panel domain (TLS-ALPN-01 on 443 only) ---
 mkdir -p "$CERTDIR"
 if [ -f "$CERTDIR/fullchain.pem" ] && openssl x509 -in "$CERTDIR/fullchain.pem" -noout -checkend 86400 >/dev/null 2>&1; then
   echo "panel cert already valid, skipping issue"
 else
-  "$ACME" --issue -d "$DOMAIN" $ACME_MODE --keylength ec-256 >/tmp/acme-marz.log 2>&1 \
-    || { echo "cert issue FAILED:"; tail -5 /tmp/acme-marz.log; exit 1; }
+  "$ACME" --issue -d "$DOMAIN" $ACME_MODE --server letsencrypt --keylength ec-256 >/tmp/acme-marz.log 2>&1 \
+    || { echo "cert issue FAILED:"; tail -20 /tmp/acme-marz.log; exit 1; }
 fi
 "$ACME" --install-cert -d "$DOMAIN" --ecc \
   --key-file "$CERTDIR/key.pem" --fullchain-file "$CERTDIR/fullchain.pem" \
   --reloadcmd "systemctl reload caddy 2>/dev/null || systemctl restart caddy" >>/tmp/acme-marz.log 2>&1
-if openssl x509 -in "$CERTDIR/fullchain.pem" -noout -subject 2>/dev/null | grep -q "$DOMAIN"; then
+if openssl x509 -in "$CERTDIR/fullchain.pem" -noout -text 2>/dev/null | grep -q "DNS:$DOMAIN"; then
   result "Panel cert" "PASS - $(openssl x509 -in "$CERTDIR/fullchain.pem" -noout -enddate | cut -d= -f2)"
 else
   result "Panel cert" "FAIL - see /tmp/acme-marz.log"; echo "$RESULTS"; exit 1
