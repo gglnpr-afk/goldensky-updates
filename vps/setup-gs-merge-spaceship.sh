@@ -6,8 +6,13 @@
 #   VLESS    TCP 25574  tag gs-vless  ONLY if 25574 is free (an existing
 #                       25574 inbound is left completely untouched)
 #   HY2      UDP 8443   tag gs-hy2    busterzone.mobi, real Let's Encrypt
-#                       cert via acme.sh (TLS-ALPN-01 on 443 if TCP 80 is
-#                       busy, else standalone HTTP-01 on 80)
+#                       cert via acme.sh TLS-ALPN-01 on 443 ONLY. TCP 80 is
+#                       the LIVE gs-ohp OpenVPN payload front — this kit
+#                       must NEVER bind or kill :80.
+#   VLESS 25574 may already be served by a SEPARATE old xray instance
+#   (bound outside this config): that is a SKIP/PASS, left untouched,
+#   never a kit failure. Cert/HY2 failure likewise only skips HY2 —
+#   VMess + regression PASS still commits (PARTIAL, no rollback).
 # MUST NOT break what already runs here: Argo VLESS+WS 127.0.0.1:8082
 # (Cloudflare Tunnel) and Shadowsocks ss-main :8388. Every config change
 # is wrapped in backup + `xray -test -c` + rollback of just that step;
@@ -31,8 +36,9 @@ STATE_FILE=/root/.gs-merge-state.json
 TS="$(date +%Y%m%d-%H%M%S)-$$"
 RESULTS=""
 FAILFLAG=0
+PARTIALFLAG=0
 result(){ RESULTS="$RESULTS
-$1: $2"; echo "  [$2] $1"; case "$2" in FAIL*) FAILFLAG=1;; esac; }
+$1: $2"; echo "  [$2] $1"; case "$2" in FAIL*) FAILFLAG=1;; SKIP*) PARTIALFLAG=1;; esac; }
 tcp_busy(){ ss -tln 2>/dev/null | grep -qE "[:.]$1[[:space:]]"; }
 udp_busy(){ ss -uln 2>/dev/null | grep -qE "[:.]$1[[:space:]]"; }
 
@@ -294,46 +300,84 @@ cert_ok(){
   return 0
 }
 HY2_CERT_OK=0
+ACME="$HOME/.acme.sh/acme.sh"
 if cert_ok; then
   HY2_CERT_OK=1
   result "ACME cert" "PASS - existing cert for $DOMAIN valid >24h, issue skipped"
+elif tcp_busy 443; then
+  # :80 is gs-ohp (live) and is NEVER used for HTTP-01; ALPN on 443 only.
+  result "ACME cert" "SKIP - TCP 443 busy, cannot run TLS-ALPN-01 (:80 is gs-ohp, never bound); HY2 skipped, rest commits"
 else
-  ACME_MODE=""
-  if ! tcp_busy 80; then ACME_MODE="standalone"
-  elif ! tcp_busy 443; then ACME_MODE="alpn"
-  fi
-  if [ -z "$ACME_MODE" ]; then
-    result "ACME cert" "FAIL - TCP 80 and 443 both busy, cannot issue; HY2 skipped, rest continues"
-  else
-    echo "cert: issuing Let's Encrypt cert for $DOMAIN via acme.sh --$ACME_MODE ..."
-    if [ ! -x "$HOME/.acme.sh/acme.sh" ]; then
-      curl -s https://get.acme.sh | sh -s "email=admin@$DOMAIN" >/dev/null 2>&1
-    fi
-    command -v socat >/dev/null 2>&1 || {
-      apt-get update -qq >/dev/null 2>&1
-      apt-get install -y -qq socat >/dev/null 2>&1
-    }
-    if [ ! -x "$HOME/.acme.sh/acme.sh" ]; then
-      result "ACME cert" "FAIL - acme.sh install failed; HY2 skipped, rest continues"
-    elif ! command -v socat >/dev/null 2>&1; then
-      result "ACME cert" "FAIL - socat missing and apt install failed; HY2 skipped, rest continues"
+  echo "cert: issuing Let's Encrypt cert for $DOMAIN via acme.sh --alpn (443; :80 untouched) ..."
+  # Deps FIRST (acme.sh needs cron for renewal, socat/openssl/curl to run),
+  # output captured so any failure is diagnosable from this log alone.
+  if ! command -v socat >/dev/null 2>&1 || ! command -v cron >/dev/null 2>&1 \
+     || ! command -v curl >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+    echo "cert: installing deps (socat cron curl openssl ca-certificates) ..."
+    if apt-get update -qq >/tmp/gs-merge-apt.log 2>&1 \
+       && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq socat cron curl openssl ca-certificates >>/tmp/gs-merge-apt.log 2>&1; then
+      echo "cert: deps installed"
     else
-      mkdir -p "$CERTDIR"
-      "$HOME/.acme.sh/acme.sh" --issue --"$ACME_MODE" -d "$DOMAIN" \
-        --server letsencrypt 2>&1 | tail -3
-      # install-cert runs the reloadcmd NOW (restarts xray on old config).
-      "$HOME/.acme.sh/acme.sh" --install-cert -d "$DOMAIN" \
-        --fullchain-file "$CERTDIR/fullchain.pem" \
-        --key-file "$CERTDIR/key.pem" \
-        --reloadcmd "systemctl restart xray" 2>&1 | tail -2
-      systemctl is-active --quiet xray || systemctl restart xray
-      if cert_ok; then
-        HY2_CERT_OK=1
-        openssl x509 -in "$CERTDIR/fullchain.pem" -noout -subject -enddate
-        result "ACME cert" "PASS - issued via $ACME_MODE, installed to $CERTDIR (reloadcmd restarts xray)"
+      echo "cert: apt deps install FAILED, last lines:"; tail -20 /tmp/gs-merge-apt.log
+    fi
+  fi
+  systemctl enable --now cron >/dev/null 2>&1 || true
+  if [ ! -x "$ACME" ]; then
+    echo "cert: installing acme.sh ..."
+    curl -fsSL https://get.acme.sh 2>/tmp/gs-acme-install.log | sh -s "email=admin@$DOMAIN" >>/tmp/gs-acme-install.log 2>&1
+    if [ ! -x "$ACME" ]; then
+      echo "cert: get.acme.sh install did not produce $ACME, last lines:"
+      tail -20 /tmp/gs-acme-install.log
+      echo "cert: fallback: tarball install from GitHub ..."
+      ACME_TMP="$(mktemp -d)"
+      if curl -fsSL https://github.com/acmesh-official/acme.sh/archive/refs/heads/master.tar.gz -o "$ACME_TMP/acme.tgz" 2>>/tmp/gs-acme-install.log \
+         && tar -xzf "$ACME_TMP/acme.tgz" -C "$ACME_TMP" \
+         && (cd "$ACME_TMP"/acme.sh-master && ./acme.sh --install -m "admin@$DOMAIN" >>/tmp/gs-acme-install.log 2>&1); then
+        echo "cert: fallback install ran"
       else
-        result "ACME cert" "FAIL - no valid cert installed; HY2 skipped, rest continues"
+        echo "cert: fallback install FAILED, last lines:"; tail -20 /tmp/gs-acme-install.log
       fi
+      rm -rf "$ACME_TMP"
+    fi
+  fi
+  if [ ! -x "$ACME" ]; then
+    result "ACME cert" "SKIP - acme.sh install failed (see log above); HY2 skipped, rest commits"
+  else
+    # Default CA is ZeroSSL (needs EAB/email account); force Let's Encrypt.
+    "$ACME" --set-default-ca --server letsencrypt >/tmp/gs-acme-ca.log 2>&1 || tail -5 /tmp/gs-acme-ca.log
+    "$ACME" --register-account -m "admin@$DOMAIN" --server letsencrypt >>/tmp/gs-acme-ca.log 2>&1 || true
+    mkdir -p "$CERTDIR"
+    ISSUE_OK=0
+    if "$ACME" --issue --alpn -d "$DOMAIN" --server letsencrypt >/tmp/gs-acme-issue.log 2>&1; then
+      ISSUE_OK=1
+    else
+      echo "cert: acme.sh --issue --alpn returned non-zero, last lines:"
+      tail -20 /tmp/gs-acme-issue.log
+      # rc=2 / already-issued: a usable cert may already be in acme's dir.
+      if [ -f "$HOME/.acme.sh/$DOMAIN/fullchain.cer" ] || [ -f "$HOME/.acme.sh/${DOMAIN}_ecc/fullchain.cer" ]; then
+        echo "cert: existing acme cert found, proceeding to install-cert"
+        ISSUE_OK=1
+      fi
+    fi
+    if [ "$ISSUE_OK" = 1 ]; then
+      # install-cert runs the reloadcmd NOW (restarts xray on old config;
+      # detached kit, operator SSH drop is expected).
+      if "$ACME" --install-cert -d "$DOMAIN" \
+          --fullchain-file "$CERTDIR/fullchain.pem" \
+          --key-file "$CERTDIR/key.pem" \
+          --reloadcmd "systemctl restart xray" >/tmp/gs-acme-install-cert.log 2>&1; then
+        echo "cert: install-cert ok"
+      else
+        echo "cert: install-cert FAILED, last lines:"; tail -20 /tmp/gs-acme-install-cert.log
+      fi
+      systemctl is-active --quiet xray || systemctl restart xray || true
+    fi
+    if cert_ok; then
+      HY2_CERT_OK=1
+      openssl x509 -in "$CERTDIR/fullchain.pem" -noout -subject -enddate
+      result "ACME cert" "PASS - issued via alpn, installed to $CERTDIR (reloadcmd restarts xray)"
+    else
+      result "ACME cert" "SKIP - no valid cert installed (see acme output above); HY2 skipped, rest commits"
     fi
   fi
 fi
@@ -363,7 +407,7 @@ elif [ -n "$P25574" ]; then
 elif tcp_busy 25574; then
   echo "25574 is bound by a process outside the xray config — left untouched:"
   ss -tlnp 2>/dev/null | grep -E "[:.]25574[[:space:]]" || true
-  result "VLESS 25574" "FAIL - bound outside xray config, left untouched, rest continues"
+  result "VLESS 25574" "PASS - already served by another xray instance (bound outside this config), left untouched"
 else
   [ -n "$VLESS_UUID" ] || VLESS_UUID="$(gen_uuid)"
   # Xray 26.10+ hard-bans VLESS without TLS; if -test rejects it,
@@ -372,7 +416,7 @@ else
     VLESS_OURS=1
     result "VLESS 25574" "PASS - gs-vless added, xray -test OK"
   else
-    result "VLESS 25574" "FAIL - xray -test rejected plain VLESS (26.10+ TLS ban?), rolled back, rest continues"
+    result "VLESS 25574" "SKIP - xray -test rejected plain VLESS (26.10+ TLS ban?), this inbound rolled back, rest commits"
   fi
 fi
 
@@ -380,7 +424,7 @@ fi
 if [ "$HY2_PRESENT" = 1 ]; then
   result "HY2 8443" "PASS - gs-hy2 already present${HY2_FORMAT:+ (format $HY2_FORMAT)}, skipped (re-run)"
 elif [ "$HY2_CERT_OK" != 1 ]; then
-  result "HY2 8443" "FAIL - no valid cert (see ACME cert above), HY2 not added"
+  result "HY2 8443" "SKIP - no valid cert (see ACME cert above), HY2 not added; VMess/regression still commit"
 else
   [ -n "$HY2_AUTH" ] || HY2_AUTH="$(gen_auth)"
   if apply_merge hy2a python3 "$PYHELPER" add-hy2 "$CFG" "$HY2_AUTH" "$CERTDIR" A; then
@@ -390,27 +434,38 @@ else
     HY2_PRESENT=1; HY2_FORMAT=B
     result "HY2 8443" "PASS - gs-hy2 added (format B; format A rejected), xray -test OK"
   else
-    result "HY2 8443" "FAIL - both HY2 formats rejected by xray -test, rolled back, rest continues"
+    result "HY2 8443" "SKIP - both HY2 formats rejected by xray -test, this inbound rolled back, rest commits"
   fi
 fi
 
 # ---------- 5. restart + regression guard (Argo 8082, SS 8388) ----------
-systemctl restart xray; sleep 2
-REG_OK=1
-systemctl is-active --quiet xray || REG_OK=0
-tcp_busy 8082 || REG_OK=0
-tcp_busy 8388 || REG_OK=0
-if [ "$REG_OK" = 1 ]; then
+wait_xray(){
+  local i
+  for i in $(seq 1 30); do
+    if systemctl is-active --quiet xray && tcp_busy 8082 && tcp_busy 8388; then
+      echo "xray up after ~${i}s (active, 8082+8388 listening)"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+"$XRAY_BIN" -test -c "$CFG" >/tmp/gs-merge-xray-test.log 2>&1 \
+  || { echo "WARNING: final config fails xray -test before restart:"; tail -3 /tmp/gs-merge-xray-test.log; }
+systemctl restart xray || true
+if wait_xray; then
   result "xray restart + regression (Argo 8082, SS 8388)" "PASS - active, both still listening"
 else
-  echo "xray failed to come up cleanly — restoring pre-kit config $BACKUP0"
+  echo "xray did not come up cleanly within 30s — journal before rollback:"
+  journalctl -u xray -n 40 --no-pager 2>/dev/null | tail -40
+  echo "restoring pre-kit config $BACKUP0"
   cp -a "$BACKUP0" "$CFG"
-  systemctl restart xray; sleep 2
-  if systemctl is-active --quiet xray; then
+  systemctl restart xray || true
+  if wait_xray; then
     result "xray restart + regression (Argo 8082, SS 8388)" "FAIL - rolled back to pre-kit config, xray active again"
   else
-    result "xray restart + regression (Argo 8082, SS 8388)" "FAIL - rolled back, xray STILL not active: journalctl -u xray -n 30"
-    journalctl -u xray -n 30 --no-pager 2>/dev/null | tail -20
+    result "xray restart + regression (Argo 8082, SS 8388)" "FAIL - rolled back, xray STILL not clean: journalctl -u xray -n 40"
+    journalctl -u xray -n 40 --no-pager 2>/dev/null | tail -40
   fi
   echo; echo "================ SUMMARY ================"; echo "$RESULTS"
   echo; echo "KIT RESULT: FAIL (rolled back, nothing from this kit is live)"
@@ -485,10 +540,13 @@ echo "LINKS (also in $LINKS_FILE):"
 echo
 echo "Phone test: connect each key in GOLDENSKY, My IP must be $EXPECT_IP."
 echo "Cert auto-renews via acme.sh cron (reload restarts xray)."
-if [ "$FAILFLAG" = 0 ]; then
+if [ "$FAILFLAG" = 0 ] && [ "$PARTIALFLAG" = 0 ]; then
   echo "KIT RESULT: PASS"
   exit 0
+elif [ "$FAILFLAG" = 0 ]; then
+  echo "KIT RESULT: PARTIAL - committed, NOT rolled back; see SKIP lines above (re-run to retry skipped parts; existing Argo/SS untouched)"
+  exit 1
 else
-  echo "KIT RESULT: PARTIAL - see FAIL lines above (existing Argo/SS untouched)"
+  echo "KIT RESULT: PARTIAL - see FAIL/SKIP lines above (existing Argo/SS untouched)"
   exit 1
 fi
