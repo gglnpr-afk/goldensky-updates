@@ -1,6 +1,6 @@
 {
-  "versionCode": 14,
-  "versionName": "1.13",
-  "url": "https://github.com/gglnpr-afk/goldensky-updates/releases/download/tempmail-v1.13/GOLDENSKY-TempMail.2.apk",
-  "notes": "Domain အသစ် ၂ ခု ထပ်ထည့်ထားပါတယ် — luciferdead.com နဲ့ secondfamilys.com (ကိုယ်ပိုင် server, unlimited, recovery code သုံးလို့ရ)။"
+  "versionCode": 23,
+  "versionName": "2.0.3",
+  "url": "https://github.com/gglnpr-afk/goldensky-updates/releases/download/tempmail-v2.0.3/GOLDENSKY-TempMail-2.0.3.apk",
+  "notes": "Design အသစ် Aurora Glass၊ OTP Radar auto-copy၊ Floating OTP Bubble၊ QR Email၊ Switch Email နဲ့ Guerrilla Mail domain အသစ် ပါဝင်ပါတယ်။"
 }
